@@ -1,0 +1,6 @@
+.venv/
+game/
+keep/**/*.dll
+keep/dxc/
+*.log
+*-hw.tsv

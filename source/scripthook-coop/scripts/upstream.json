@@ -1,0 +1,32 @@
+{
+  "imgui": [
+    "ocornut/imgui",
+    "c1aaac65e896a45f81f47a4d68f9959e0f86c859",
+    "b53d94b4ece2cfa70360ce8b26875c26f8d57d55712de62b13e57a7ea60a6ab5"
+  ],
+  "larp": [
+    "larpcity/larp",
+    "00af3db58c7dd218888584cac1f94c7232286f49",
+    "9c8e9c61525868662897f872426eecdfac819da7d510df344da67154a514c234"
+  ],
+  "minhook": [
+    "TsudaKageyu/minhook",
+    "c3fcafdc10146beb5919319d0683e44e3c30d537",
+    "cdcb160f734d81bd4d235dfea79e3f5a661c8ef0ab74fa814272aa5449069034"
+  ],
+  "scripthook-vi": [
+    "modpapi/scripthook-vi",
+    "78032d49a1e67941f370962707bb324670f82ca1",
+    "049e984f12268a282d5e3991e32bb5c2e77f982c649bd1fbfe1a76737ac98d98"
+  ],
+  "zycore": [
+    "zyantific/zycore-c",
+    "0b2432ced0884fd152b471d97ecf0258ff4d859f",
+    "5a3fa3cfe9631ec6aedde911121e2e27f192ec66660b703e354eafa736e4b9a5"
+  ],
+  "zydis": [
+    "zyantific/zydis",
+    "a2278f1d254e492f6a6b39f6cb5d1f5d515659dc",
+    "8e4a93bfb31cfcc6334510a524505ddbe62b9a502886847b819e701b8d6d4b02"
+  ]
+}

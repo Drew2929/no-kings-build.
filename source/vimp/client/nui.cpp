@@ -1,0 +1,413 @@
+// NUI (see nui.h): the vimp.asi side of resource pages.
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+#include "nui.h"
+
+#include "gamewindow.h"
+
+#include <algorithm>
+#include <cstring>
+#include <set>
+#include <vector>
+
+namespace nui {
+namespace {
+
+// Frame kinds (cli/src/nui.rs has the same).
+enum : uint8_t {
+    TO_FILE = 1,
+    TO_PAGE = 2,
+    TO_DROP = 3,
+    TO_MESSAGE = 4,
+    TO_FOCUS = 5,
+    TO_REPLY = 6,
+    FROM_CALL = 10,
+    FROM_HELLO = 11,
+    FROM_LOG = 13,
+    TO_DEVTOOLS = 14,
+};
+// The player's own pages (personal.h), apart from the resources' (an older page window ignores these kinds).
+enum : uint8_t { TO_PFILE = 7, TO_PPAGE = 8, TO_PDROP = 9, TO_PMESSAGE = 12 };
+
+constexpr uint32_t kMaxFrameBytes = 64u * 1024u * 1024u;
+const char* const kUiPageMarker = "__vimp_ui_page";
+
+std::string g_exe;
+void (*g_log)(const char*) = nullptr;
+SOCKET g_listen = INVALID_SOCKET, g_sock = INVALID_SOCKET;
+HANDLE g_proc = nullptr;
+DWORD g_procId = 0;
+bool g_failed = false;     // the helper could not start: no pages this session (said once)
+std::string g_out, g_in;   // bytes waiting to go, bytes read and not yet a whole frame
+size_t g_outOff = 0, g_inOff = 0;  // read cursors: O(N) drain instead of O(N^2) erase(0, ...) shifts
+std::set<std::string> g_pages;
+std::set<std::string> g_personal;  // the player's own pages shown
+std::map<std::string, bool> g_keepInputByRes;
+std::string g_focusRes;    // the resource that holds the focus ("" none)
+bool g_kb = false, g_cursor = false;
+uint64_t g_logWindowStart = 0;
+int g_logWindowCount = 0;
+
+void log(const std::string& s) {
+    if (g_log) g_log(("nui: " + s).c_str());
+}
+
+void put(std::string& o, const std::string& field) {
+    uint32_t n = static_cast<uint32_t>(field.size());
+    o.append(reinterpret_cast<const char*>(&n), 4);
+    o += field;
+}
+
+void frame(uint8_t kind, std::initializer_list<const std::string*> fields) {
+    size_t bodyLen = 1;
+    for (const std::string* f : fields) bodyLen += 4 + f->size();
+    g_out.reserve(g_out.size() + 4 + bodyLen);
+    uint32_t n = static_cast<uint32_t>(bodyLen);
+    g_out.append(reinterpret_cast<const char*>(&n), 4);
+    g_out.push_back(static_cast<char>(kind));
+    for (const std::string* f : fields) put(g_out, *f);
+}
+
+void compact(std::string& buf, size_t& off) {
+    if (off == 0) return;
+    if (off >= buf.size()) {
+        buf.clear();
+        off = 0;
+        if (buf.capacity() > (2u << 20)) buf.shrink_to_fit();
+    } else if (off >= 65536 && off * 2 >= buf.size()) {
+        buf.erase(0, off);
+        off = 0;
+    }
+}
+
+HWND findGameHwnd() { return gamewindow::find(); }
+
+bool keepInputOf(const std::string& res) {
+    auto it = g_keepInputByRes.find(res);
+    return it != g_keepInputByRes.end() && it->second;
+}
+
+void sendFocus(const std::string& res, bool keyboard, bool cursor, bool keep) {
+    // Only allow taking foreground when activation is actually requested (keyboard, or cursor without keepInput).
+    if ((keyboard || (cursor && !keep)) && g_procId) AllowSetForegroundWindow(g_procId);
+    std::string kb = keyboard ? "1" : "0", cu = cursor ? "1" : "0", ki = keep ? "1" : "0";
+    frame(TO_FOCUS, {&res, &kb, &cu, &ki});
+}
+
+// Listens on a free local port and starts `vimp.exe nui` pointed at it and at the game's window.
+void start() {
+    if (g_proc || g_failed) return;
+    if (g_exe.empty() || GetFileAttributesA(g_exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        g_failed = true;
+        log("no vimp.exe to show resource pages (nui_host in vimp.ini, or VIMP_NUI_HOST); pages stay off");
+        return;
+    }
+    HWND game = findGameHwnd();
+    g_listen = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int len = sizeof a;
+    if (g_listen == INVALID_SOCKET || bind(g_listen, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0 || listen(g_listen, 1) != 0 ||
+        getsockname(g_listen, reinterpret_cast<sockaddr*>(&a), &len) != 0) {
+        g_failed = true;
+        log("cannot open a local port for the pages");
+        return;
+    }
+    u_long nb = 1;
+    ioctlsocket(g_listen, FIONBIO, &nb);
+    char cmd[1024];
+    snprintf(cmd, sizeof cmd, "\"%s\" nui --port %u --hwnd %llu --pid %lu", g_exe.c_str(), ntohs(a.sin_port),
+             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(game)), GetCurrentProcessId());
+    STARTUPINFOA si{};
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessA(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        g_failed = true;
+        log("cannot start " + g_exe + " (error " + std::to_string(GetLastError()) + "); pages stay off");
+        return;
+    }
+    CloseHandle(pi.hThread);
+    g_proc = pi.hProcess;
+    g_procId = pi.dwProcessId;
+    log(std::string("started the page window: ") + cmd);
+}
+
+void closeAll(const char* why) {
+    if (g_sock != INVALID_SOCKET) closesocket(g_sock);
+    if (g_listen != INVALID_SOCKET) closesocket(g_listen);
+    g_sock = g_listen = INVALID_SOCKET;
+    if (g_proc) CloseHandle(g_proc);
+    g_proc = nullptr;
+    g_procId = 0;
+    g_out.clear();
+    g_in.clear();
+    g_outOff = g_inOff = 0;
+    g_pages.clear();
+    g_keepInputByRes.clear();
+    g_focusRes.clear();
+    g_kb = false;
+    g_cursor = false;
+    g_failed = true;
+    log(why);
+}
+
+bool takeField(const char*& p, size_t& n, std::string& out) {
+    if (n < 4) return false;
+    uint32_t len;
+    memcpy(&len, p, 4);
+    p += 4;
+    n -= 4;
+    if (len > n) return false;
+    out.assign(p, len);
+    p += len;
+    n -= len;
+    return true;
+}
+
+std::string sanitizeLog(const std::string& s) {
+    std::string out;
+    out.reserve(std::min<size_t>(s.size(), 512));
+    for (size_t i = 0; i < s.size() && out.size() < 512; ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        out.push_back(c >= 0x20 && c != 0x7F ? static_cast<char>(c) : ' ');
+    }
+    return out;
+}
+
+}  // namespace
+
+void init(const std::string& hostExe, void (*logFn)(const char*)) {
+    g_exe = hostExe;
+    g_log = logFn;
+}
+
+void page(const std::string& res, const std::string& path, const std::map<std::string, std::string>& files) {
+    start();
+    if (g_failed) return;
+    for (auto& [p, bytes] : files) {
+        if (p == kUiPageMarker) continue;
+        if (p.size() > 4 && p.compare(p.size() - 4, 4, ".lua") == 0) continue;  // scripts stay here
+        frame(TO_FILE, {&res, &p, &bytes});
+    }
+    frame(TO_PAGE, {&res, &path});
+    g_pages.insert(res);
+    log("page of " + res + ": " + path);
+}
+
+void drop(const std::string& res) {
+    g_keepInputByRes.erase(res);
+    if (!g_pages.erase(res)) return;
+    if (g_focusRes == res) focus(res, false, false);
+    frame(TO_DROP, {&res});
+}
+
+bool hasPage(const std::string& res) { return g_pages.count(res) != 0; }
+
+void message(const std::string& res, const std::string& json) {
+    if (g_failed || !g_pages.count(res)) return;
+    frame(TO_MESSAGE, {&res, &json});
+}
+
+void focus(const std::string& res, bool keyboard, bool cursor) {
+    if (g_failed || !g_pages.count(res)) return;
+    if (!keyboard && !cursor && g_focusRes != res) return;  // it held nothing
+    g_focusRes = keyboard || cursor ? res : "";
+    g_kb = keyboard;
+    g_cursor = cursor;
+    bool keep = (keyboard || cursor) ? keepInputOf(res) : false;
+    sendFocus(res, keyboard, cursor, keep);
+}
+
+void keepInput(const std::string& res, bool keep) {
+    g_keepInputByRes[res] = keep;
+    if (!g_failed && g_focusRes == res && (g_kb || g_cursor)) {
+        sendFocus(res, g_kb, g_cursor, keep);
+    }
+}
+
+bool focused() { return !g_focusRes.empty(); }
+
+bool keepingInput() { return !g_focusRes.empty() && keepInputOf(g_focusRes); }
+
+bool helperFocused() {
+    if (g_procId == 0) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid == g_procId;
+}
+
+bool cursorPosition(int& x, int& y) {
+    x = 0;
+    y = 0;
+    POINT pt{};
+    if (!GetCursorPos(&pt)) return false;
+    HWND game = findGameHwnd();
+    if (!game) return false;
+    if (!ScreenToClient(game, &pt)) return false;
+    x = static_cast<int>(pt.x);
+    y = static_cast<int>(pt.y);
+    return true;
+}
+
+bool setCursorLocation(float x, float y) {
+    HWND fg = GetForegroundWindow();
+    DWORD fgPid = 0;
+    GetWindowThreadProcessId(fg, &fgPid);
+    if (fgPid != GetCurrentProcessId() && (g_procId == 0 || fgPid != g_procId)) return false;
+    HWND game = findGameHwnd();
+    if (!game) return false;
+    RECT r{};
+    if (!GetClientRect(game, &r)) return false;
+    int w = r.right - r.left, h = r.bottom - r.top;
+    if (w <= 0 || h <= 0) return false;
+    float cx = std::clamp(x, 0.0f, 1.0f);
+    float cy = std::clamp(y, 0.0f, 1.0f);
+    POINT pt{static_cast<LONG>(cx * static_cast<float>(w)), static_cast<LONG>(cy * static_cast<float>(h))};
+    if (!ClientToScreen(game, &pt)) return false;
+    return SetCursorPos(pt.x, pt.y) != 0;
+}
+
+void reply(uint32_t id, const std::string& text) {
+    if (g_failed) return;
+    std::string sid = std::to_string(id);
+    frame(TO_REPLY, {&sid, &text});
+}
+
+void poll(const std::function<void(const std::string&, const std::string&, const std::string&, uint32_t)>& call) {
+    if (!g_proc || g_failed) return;
+    if (g_sock == INVALID_SOCKET) {
+        DWORD code = 0;
+        if (GetExitCodeProcess(g_proc, &code) && code != STILL_ACTIVE) {
+            closeAll(("the page window ended (code " + std::to_string(code) + ") before it connected").c_str());
+            return;
+        }
+        SOCKET s = accept(g_listen, nullptr, nullptr);
+        if (s == INVALID_SOCKET) return;
+        u_long nb = 1;
+        ioctlsocket(s, FIONBIO, &nb);
+        BOOL nd = TRUE;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nd), sizeof nd);
+        int bufSz = 1 << 20;
+        setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&bufSz), sizeof bufSz);
+        setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&bufSz), sizeof bufSz);
+        g_sock = s;
+        closesocket(g_listen);
+        g_listen = INVALID_SOCKET;
+        log("the page window connected");
+    }
+    while (g_outOff < g_out.size()) {
+        size_t rem = g_out.size() - g_outOff;
+        int sent = send(g_sock, g_out.data() + g_outOff, static_cast<int>(std::min<size_t>(rem, 1 << 20)), 0);
+        if (sent > 0) {
+            g_outOff += static_cast<size_t>(sent);
+            continue;
+        }
+        if (WSAGetLastError() == WSAEWOULDBLOCK) break;
+        closeAll("the page window went away (send)");
+        return;
+    }
+    compact(g_out, g_outOff);
+    char buf[16384];
+    while (true) {
+        int got = recv(g_sock, buf, sizeof buf, 0);
+        if (got > 0) {
+            g_in.append(buf, static_cast<size_t>(got));
+            continue;
+        }
+        if (got == 0 || WSAGetLastError() != WSAEWOULDBLOCK) {
+            closeAll("the page window went away");
+            return;
+        }
+        break;
+    }
+    while (g_in.size() - g_inOff >= 4) {
+        uint32_t len;
+        memcpy(&len, g_in.data() + g_inOff, 4);
+        if (len > kMaxFrameBytes) {
+            closeAll("the page window sent an oversized frame");
+            return;
+        }
+        if (g_in.size() - g_inOff < 4 + static_cast<size_t>(len)) break;
+        const char* p = g_in.data() + g_inOff + 4;
+        size_t n = len;
+        uint8_t kind = n ? static_cast<uint8_t>(*p) : 0;
+        ++p;
+        if (n) --n;
+        if (kind == FROM_CALL) {
+            std::string res, name, body, id;
+            if (takeField(p, n, res) && takeField(p, n, name) && takeField(p, n, body) && takeField(p, n, id))
+                call(res, name, body, static_cast<uint32_t>(strtoul(id.c_str(), nullptr, 10)));
+        } else if (kind == FROM_HELLO) {
+            log("the page window is ready");
+        } else if (kind == FROM_LOG) {
+            std::string res, msg;
+            if (takeField(p, n, res) && takeField(p, n, msg)) {
+                uint64_t now = GetTickCount64();
+                if (now - g_logWindowStart > 2000) {
+                    g_logWindowStart = now;
+                    g_logWindowCount = 0;
+                }
+                if (++g_logWindowCount <= 12) log("[" + sanitizeLog(res) + "] " + sanitizeLog(msg));
+            }
+        }
+        g_inOff += 4 + static_cast<size_t>(len);
+    }
+    compact(g_in, g_inOff);
+}
+
+void personalPage(const std::string& name, const std::string& path, const std::map<std::string, std::string>& files) {
+    start();
+    if (g_failed) return;
+    for (auto& [p, bytes] : files) frame(TO_PFILE, {&name, &p, &bytes});
+    frame(TO_PPAGE, {&name, &path});
+    g_personal.insert(name);
+    log("personal page " + name + ": " + path);
+}
+
+void personalDrop(const std::string& name) {
+    if (!g_personal.erase(name)) return;
+    frame(TO_PDROP, {&name});
+}
+
+void personalMessage(const std::string& name, const std::string& json) {
+    if (g_failed || !g_personal.count(name)) return;
+    // Only the newest feed matters: one that has not gone yet (the window not connected) is not queued behind others.
+    if (g_out.size() - g_outOff > (4u << 20)) return;
+    frame(TO_PMESSAGE, {&name, &json});
+}
+
+bool hasPersonal() { return !g_personal.empty(); }
+
+bool usable() { return !g_failed; }
+
+bool openDevTools() {
+    if (!g_proc || g_failed) return false;
+    frame(TO_DEVTOOLS, {});
+    return true;
+}
+
+void reset() {
+    std::set<std::string> pages = g_pages;
+    for (auto& r : pages) drop(r);
+    g_keepInputByRes.clear();
+}
+
+void shutdown() {
+    if (g_sock != INVALID_SOCKET) closesocket(g_sock);
+    if (g_listen != INVALID_SOCKET) closesocket(g_listen);
+    g_sock = g_listen = INVALID_SOCKET;
+    if (g_proc) {
+        TerminateProcess(g_proc, 0);
+        CloseHandle(g_proc);
+    }
+    g_proc = nullptr;
+    g_procId = 0;
+}
+
+}  // namespace nui

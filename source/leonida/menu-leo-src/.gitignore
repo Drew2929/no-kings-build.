@@ -1,0 +1,4 @@
+# Build outputs and logs
+build/
+*.log
+*.dll.old

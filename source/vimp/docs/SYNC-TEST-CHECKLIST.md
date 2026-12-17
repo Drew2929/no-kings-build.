@@ -1,0 +1,72 @@
+# Sync Plan In-Game Test Checklist (S35)
+
+Every new feature in Phases 0–6 ships **OFF by default** in `server.cfg` (and `vimp.ini`) until tested in-game and verified via its 60-second `vimp.log` counter line. Editing **`server.cfg` alone is enough** — all client sync/transport convars below replicate automatically (both `set` and `setr` work) and all `HELLO_*` capabilities are negotiated by the server without touching `vimp.ini`. Once a feature passes its two-player test with zero errors, flip its default to `on` in the next beta.
+
+## Phase 0 — Network Transport & Scheduling (N1–N12)
+
+| Id | `server.cfg` convar | Default | How to test | Pass criteria |
+| --- | --- | --- | --- | --- |
+| N1 | `set vimp_net_batch on` | `off` | Join with 2+ players, inspect `net:` / `vimp-netbench` | Multi-item `REL_BATCH` & piggybacked ACKs; zero stalls |
+| N2 | `set vimp_net_rto on` + `set vimp_net_fast_retransmit on` | `off` | Test over lossy internet / `vimp-netbench --profile bad` | Lower event p99 and join time; zero stuck items |
+| N3 | `set vimp_net_quant on` | `off` | 2+ players driving & walking | ~29% lower `down_kbps`, no position jitter |
+| N4 | `set vimp_net_delta on` | `off` | Many stationary entities | Lower `down_kbps` when standing still, zero drift |
+| N5 | `set vimp_priority_sync on` + `set vimp_net_budget_kbps 256` | `off` / `0` | 32–64 bots + NPCs | Bandwidth stays near budget; near players stay smooth |
+| N9 | `set vimp_delay_max_ms 700` | `400` | High-jitter/loss client | Lower `past_newest_%` and vehicle error |
+| N10 | `set vimp_congestion_control on` | `off` | High-loss client | Far entities throttle cleanly, near entities unaffected |
+| N11 | `set vimp_max_dgram_bytes 1200` | `1200` | Default MTU | No fragmentation |
+| N12 | `set vimp_session_token on` | `off` | Normal play + spoofed UDP packet | `spoof_dropped` increments on forged packet; normal play unaffected |
+
+## Phase 1 — Cheap & Visible (S1–S8)
+
+| Id | `server.cfg` convar | Default | 60 s log prefix | In-game test |
+| --- | --- | --- | --- | --- |
+| S1 | `set vimp_npc_outfit_ref 1` | `0` | `npcs:` | Already in develop; verify NPC copies match original clothes |
+| S2/S3 | `set vimp_world on` | `on` | `world:` | Already in develop; verify `worldtime` and `worldweather` sync |
+| S4 | `set vimp_object_sync on` | `off` | `objects:` | Break a street object; second player joins late and sees it broken |
+| S5 | `set vimp_ped_activity_sync on` | `off` | `activity:` | Trigger a scenario on ped/player; remote copy replays it |
+| S6 | `set vimp_veh_horn on`, `set vimp_veh_indicators on`, `set vimp_veh_engine on`, `set vimp_veh_siren on` | `off` | `veh polish:` | Honk, toggle indicators, engine, siren audio on remote car copy |
+| S7 | `set vimp_veh_radio on` | `off` | `veh polish:` | Switch radio station as driver; verify station synced |
+| S8 | `set vimp_veh_locks on` | `off` | `veh polish:` | Lock/unlock doors, open hood/trunk; verify copy matches |
+
+## Phase 2 — NPC Behavior & Handover (S9–S12)
+
+| Id | `server.cfg` convar | Default | 60 s log prefix | In-game test |
+| --- | --- | --- | --- | --- |
+| S9 | `set vimp_npc_reactions on` | `off` | `npcs:` | Knock down or scare a shared NPC; remote copy reacts |
+| S10 | `set vimp_npc_handover on` | `off` | `npcs:` | Owner walks away or disconnects; nearby player takes over NPC without respawn |
+| S11 | `set vimp_npc_dedup on` | `off` | `npcs:` | Two players walk into same crowd; verify no double-spawned identical peds |
+| S12 | `set vimp_npc_in_vehicles on` | `off` | `npcs:` | NPC seated in shared vehicle appears seated in remote copy |
+
+## Phase 3 — Shared Traffic (S13–S16)
+
+| Id | `server.cfg` convar | Default | 60 s log prefix | In-game test |
+| --- | --- | --- | --- | --- |
+| S13 | `set vimp_traffic_sync on` (`set vimp_traffic_max 12`, `set vimp_traffic_radius 150`) | `off` | `traffic:` | Driven ambient traffic shared up to `vimp_traffic_max` (12) |
+| S14/S15 | `set vimp_parked_sync on` (`set vimp_parked_max 16`) | `off` | `traffic:` | Parked cars shared up to `vimp_parked_max` (16); entering one matches existing entity |
+| S16 | `set vimp_traffic_handover on` | `off` | `traffic:` | Owner drives away; nearby player takes over traffic vehicle |
+
+## Phase 4 — Police & Crime (S17–S21)
+
+| Id | `server.cfg` convar | Default | 60 s log prefix | In-game test |
+| --- | --- | --- | --- | --- |
+| S17/S20/S21 | `set vimp_crime_sync on` (optional per-item overrides: `vimp_wanted_sync`, `vimp_robbery_sync`, `vimp_alarm_sync`) | `off` | `crime:` | Gain wanted stars (`NODE_WANTED`), trigger car alarm / robbery / register loot; late joiner sees state, double-loot blocked |
+| S18/S19 | `set vimp_npc_combat_sync on` | `off` | `npcs:` | Armed/police NPCs show weapon and shots |
+
+## Phase 5 — Player & Vehicle Polish (S22–S31)
+
+| Id | `server.cfg` convar | Default | 60 s log prefix | In-game test |
+| --- | --- | --- | --- | --- |
+| S22 | `set vimp_reload_sync on` | `off` | `polish:` | Reload weapon; remote copy plays reload |
+| S23 | `set vimp_driveby_sync on` | `off` | `polish:` | Shoot from vehicle; copy aims and fires |
+| S24–S26 | `set vimp_veh_bikes on`, `set vimp_veh_boats on`, `set vimp_veh_aircraft on` | `off` | `polish:` | Ride bike, boat, heli/plane with 2 players |
+| S27 | `set vimp_veh_damage_sync on` | `off` | `polish:` | Crash car; deformation/detached parts synced |
+| S28 | `set vimp_ped_props_sync on` | `off` | `polish:` | Held props / hair / overlays synced |
+| S29 | `set vimp_injured_walk_sync on` | `off` | `polish:` | Drop below 60 HP; injured gait synced |
+| S30 | `set vimp_projectile_sync on` | `off` | `polish:` / `boom:` | Throw grenade; projectile and explosion seen by both |
+| S31 | `set vimp_parachute_sync on` | `off` | `polish:` | Jump and open parachute; remote copy skydives and opens chute |
+
+## Phase 6 — Stability & Diagnostics (S32–S34)
+
+- **S32**: `cargo test -p vimp-server --test sim soak_one_hour_keeps_counters_bounded` passes (1 simulated hour, bounded queues & tables).
+- **S33**: 32- and 64-player runs verified in `docs/NETBENCH-PHASE0.md`.
+- **S34**: Set `set vimp_sync_scoreboard on` in `server.cfg` and press **F4** in game (`scoreboard_key` in `vimp.ini`, default `F4`) to log a live `scoreboard(F4):` summary of RTT, remotes, vehicles, NPCs, traffic, objects, and crime state.

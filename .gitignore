@@ -1,0 +1,6 @@
+target/
+target-bg/
+build/
+build-*/
+*.log
+game-path.txt

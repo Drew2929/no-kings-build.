@@ -1,0 +1,26 @@
+[package]
+name = "vimp"
+version = "0.3.2"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "VI:MP: install the client, list servers, host, and start the game connected (std only)."
+
+[[bin]]
+name = "vimp"
+path = "src/main.rs"
+
+[dependencies]
+vimp-proto = { path = "../proto" }
+
+# The window (`vimp` with no command): the launcher/ page in a WebView2.
+[target.'cfg(windows)'.dependencies]
+wry = "0.58"
+tao = "0.38"
+# The NUI window's WebView2 settings and per-resource origins (https://cfx-nui-<resource>/, Range
+# requests, no browser context menu or shortcuts, as FiveM's NUI): the same versions wry already pulls in.
+webview2-com = "0.39"
+windows-core = "0.62"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
+
+[build-dependencies]
+embed-resource = "3"
